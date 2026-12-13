@@ -16,9 +16,11 @@ from execution_timer._timer import (
     log_execution_times,
     register_forbidden_nesting,
     save_execution_timings_json,
+    set_skip_condition,
+    set_synchronizer,
 )
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 __all__ = [
     "DEFAULT_CATEGORY",
@@ -37,4 +39,6 @@ __all__ = [
     "log_execution_times",
     "register_forbidden_nesting",
     "save_execution_timings_json",
+    "set_skip_condition",
+    "set_synchronizer",
 ]

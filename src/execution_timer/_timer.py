@@ -130,6 +130,20 @@ class _ExecutionTimer:
         self.timings: dict[tuple[str, ...], _TimesDict] = {}
         self.forbidden_nesting: set[tuple[str, str]] = set()
         self._sequence: Iterator[int] = count()
+        self.skip_condition: Callable[[], bool] | None = None
+        self.synchronizer: Callable[[], None] | None = None
+
+    def skipping(self) -> bool:
+        """Whether sections are currently entered and exited without being timed."""
+        condition = self.skip_condition
+        return condition is not None and condition()
+
+    def clock(self) -> float:
+        """Read the clock, after waiting for the synchronizer if one is set."""
+        synchronizer = self.synchronizer
+        if synchronizer is not None:
+            synchronizer()
+        return time.perf_counter()
 
     def snapshot(self) -> dict[tuple[str, ...], _TimesDict]:
         """Copy the registry under the lock so readers never iterate a mutating dict."""
@@ -152,7 +166,7 @@ class _ExecutionTimer:
             else:
                 entry["sequence"] = sequence
                 entry["category"] = category
-        _ = _ACTIVE_CONTEXT.set((full_name, category, time.perf_counter(), entry, parent))
+        _ = _ACTIVE_CONTEXT.set((full_name, category, self.clock(), entry, parent))
 
     def stop_timer(self, name: str) -> None:
         """Stop timing a section and accumulate its elapsed time.
@@ -164,7 +178,7 @@ class _ExecutionTimer:
         Exiting a section that is no longer active, such as one discarded that way when its
         generator is finally closed, does nothing.
         """
-        end_time = time.perf_counter()
+        end_time = self.clock()
         active = _ACTIVE_CONTEXT.get()
         frame = active
         while frame is not None and frame[0][-1] != name:
@@ -312,13 +326,15 @@ class TimerContext:
         self._timer: _ExecutionTimer = _TIMER
 
     def __enter__(self) -> TimerContext:
-        self._timer.start_timer(self.name, self.category)
+        if not self._timer.skipping():
+            self._timer.start_timer(self.name, self.category)
         return self
 
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None:
-        self._timer.stop_timer(self.name)
+        if not self._timer.skipping():
+            self._timer.stop_timer(self.name)
 
     def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
         """Decorate a function to time its execution under this context.
@@ -543,3 +559,37 @@ def register_forbidden_nesting(outer: str, inner: str) -> None:
 def clear_forbidden_nesting() -> None:
     """Remove all forbidden-nesting rules."""
     _TIMER.clear_forbidden_nesting()
+
+
+def set_skip_condition(condition: Callable[[], bool] | None) -> None:
+    """Enter and exit sections without timing them whenever ``condition()`` is true.
+
+    A skipped section takes no lock, reads no clock and changes no state, so the code it
+    wraps can be traced by a compiler that cannot follow the timer itself. With
+    ``torch.compile``, pass ``torch.compiler.is_compiling``: sections inside a compiled
+    function are left out of the report, and everything run eagerly is timed as before.
+
+    The condition is checked on entry and again on exit, so it must not change while a
+    section is open.
+
+    Args:
+        condition: Called on every entry and exit. ``None`` times every section, the
+            default.
+    """
+    _TIMER.skip_condition = condition
+
+
+def set_synchronizer(synchronizer: Callable[[], None] | None) -> None:
+    """Call ``synchronizer()`` before every clock read, so sections time asynchronous work.
+
+    GPU libraries queue work and return at once, so a section around a GPU call measures
+    how long it took to queue, not to run. A synchronizer that waits for queued work, such
+    as ``torch.cuda.synchronize`` or ``cupy.cuda.Device().synchronize``, makes each section
+    cover the work it started. Waiting stops the host from running ahead of the device,
+    which slows the program down, so set it while profiling rather than all the time.
+
+    Args:
+        synchronizer: Called at the start and end of every timed section. ``None`` reads
+            the clock directly, the default.
+    """
+    _TIMER.synchronizer = synchronizer

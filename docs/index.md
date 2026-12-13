@@ -78,6 +78,7 @@ guide/counters
 guide/categories
 guide/reports
 guide/concurrency
+guide/gpu-and-compilers
 guide/long-running
 guide/overhead
 ```

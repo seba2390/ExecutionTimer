@@ -21,6 +21,13 @@ from execution_timer import TimerContext, get_execution_times_report
    The category of sections created without one.
 ```
 
+## GPUs and compilers
+
+```{eval-rst}
+.. autofunction:: execution_timer.set_synchronizer
+.. autofunction:: execution_timer.set_skip_condition
+```
+
 ## Reports
 
 ```{eval-rst}

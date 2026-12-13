@@ -35,6 +35,8 @@ from execution_timer import (
     log_execution_times,
     register_forbidden_nesting,
     save_execution_timings_json,
+    set_skip_condition,
+    set_synchronizer,
 )
 
 P = ParamSpec("P")
@@ -49,7 +51,11 @@ THREADS_INHERIT_CONTEXT = bool(getattr(sys.flags, "thread_inherit_context", Fals
 def reset_timer() -> Iterator[None]:
     clear_execution_timings()
     clear_forbidden_nesting()
+    set_skip_condition(None)
+    set_synchronizer(None)
     yield
+    set_skip_condition(None)
+    set_synchronizer(None)
 
 
 def raw_timings() -> dict[tuple[str, ...], TimingReport]:
@@ -1242,3 +1248,75 @@ class TestSnapshotSemantics:
         assert [(record.name, record.message) for record in caplog.records] == [
             (logger.name, "\n" + get_execution_times_report(flatten=False))
         ]
+
+
+class TestSkipCondition:
+    def test_skipped_sections_are_not_recorded(self) -> None:
+        set_skip_condition(lambda: True)
+        with TimerContext("skipped"):
+            pass
+
+        @TimerContext("decorated")
+        def work() -> int:
+            return 7
+
+        assert work() == 7
+        assert raw_timings() == {}
+
+    def test_skipped_section_leaves_nesting_alone(self) -> None:
+        skipping = False
+        set_skip_condition(lambda: skipping)
+        with TimerContext("outer"):
+            skipping = True
+            with TimerContext("traced"), TimerContext("inner traced"):
+                pass
+            skipping = False
+            with TimerContext("eager"):
+                pass
+        assert set(raw_timings()) == {("outer",), ("outer", "eager")}
+
+    def test_condition_is_checked_on_every_entry(self) -> None:
+        calls: list[None] = []
+
+        def condition() -> bool:
+            calls.append(None)
+            return False
+
+        set_skip_condition(condition)
+        with TimerContext("timed"):
+            pass
+        assert len(calls) == 2
+        assert set(raw_timings()) == {("timed",)}
+
+    def test_clearing_the_condition_times_again(self) -> None:
+        set_skip_condition(lambda: True)
+        with TimerContext("skipped"):
+            pass
+        set_skip_condition(None)
+        with TimerContext("timed"):
+            pass
+        assert set(raw_timings()) == {("timed",)}
+
+
+class TestSynchronizer:
+    def test_synchronizer_runs_before_each_clock_read(self) -> None:
+        events: list[str] = []
+        set_synchronizer(lambda: events.append("sync"))
+        with TimerContext("outer"):
+            events.append("body")
+        assert events == ["sync", "body", "sync"]
+
+    def test_section_includes_time_spent_waiting(self) -> None:
+        waits = iter([0.0, 0.05])
+        set_synchronizer(lambda: time.sleep(next(waits)))
+        with TimerContext("asynchronous"):
+            pass
+        assert raw_timings()[("asynchronous",)]["time"] >= 0.04
+
+    def test_skipped_sections_do_not_synchronize(self) -> None:
+        events: list[str] = []
+        set_synchronizer(lambda: events.append("sync"))
+        set_skip_condition(lambda: True)
+        with TimerContext("skipped"):
+            pass
+        assert events == []

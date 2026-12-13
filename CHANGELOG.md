@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-13
+
+### Added
+
+- `set_synchronizer(function)`: call a function, such as `torch.cuda.synchronize`, before
+  every clock read, so sections around asynchronous GPU work time the work itself rather
+  than how long it took to queue. Off by default, since waiting slows the program down.
+- `set_skip_condition(condition)`: while `condition()` is true, sections are entered and
+  exited without taking the lock, reading the clock or changing any state. With
+  `torch.compiler.is_compiling`, TorchDynamo traces straight through timed code instead
+  of stopping at the timer, and code run eagerly is timed as before.
+
+### Documentation
+
+- A "GPUs and compilers" guide page covering both.
+
 ## [1.1.1] - 2026-10-01
 
 ### Documentation
@@ -223,7 +239,8 @@ First public release on PyPI.
   `py.typed` marker so type checkers use the inline annotations.
 - `__version__` attribute on the package.
 
-[Unreleased]: https://github.com/seba2390/ExecutionTimer/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/seba2390/ExecutionTimer/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/seba2390/ExecutionTimer/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/seba2390/ExecutionTimer/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/seba2390/ExecutionTimer/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/seba2390/ExecutionTimer/compare/v1.0.2...v1.0.3
