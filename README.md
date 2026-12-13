@@ -76,7 +76,8 @@ def preprocess(rows: list[str]) -> list[str]:
   [counters](https://seba2390.github.io/ExecutionTimer/guide/counters.html),
   [categories](https://seba2390.github.io/ExecutionTimer/guide/categories.html),
   [reports and JSON export](https://seba2390.github.io/ExecutionTimer/guide/reports.html),
-  [threads, asyncio and generators](https://seba2390.github.io/ExecutionTimer/guide/concurrency.html)
+  [threads, asyncio and generators](https://seba2390.github.io/ExecutionTimer/guide/concurrency.html),
+  [GPUs and compilers](https://seba2390.github.io/ExecutionTimer/guide/gpu-and-compilers.html)
 - [API reference](https://seba2390.github.io/ExecutionTimer/api.html)
 - [Changelog](https://github.com/seba2390/ExecutionTimer/blob/main/CHANGELOG.md) and
   [contributing guide](https://github.com/seba2390/ExecutionTimer/blob/main/CONTRIBUTING.md)
