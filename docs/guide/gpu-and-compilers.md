@@ -45,6 +45,10 @@ set_synchronizer(None)
 Waiting stops the host from running ahead of the device, so the program as a whole runs
 slower. Set a synchronizer while profiling, and leave it unset otherwise.
 
+If the synchronizer raises when a section exits, the section is recorded without the wait
+and the error becomes a {class}`RuntimeWarning`, so it can't hide an exception from your
+own code.
+
 ## Code traced by a compiler
 
 A tracing compiler such as TorchDynamo runs a function once to record the operations it

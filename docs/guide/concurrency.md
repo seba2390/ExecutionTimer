@@ -159,6 +159,7 @@ with TimerContext("import"):
 If a section is still open in a paused generator when the caller's section exits, the timer
 emits a {class}`RuntimeWarning`, records the caller's section, and discards the generator's
 unfinished section so later sections still nest correctly. Closing the generator afterwards
-does nothing. The timer never raises from exiting a section, so it can't replace an
+does nothing. This relies on the two using separate `TimerContext` objects, though they may
+share a name. The timer never raises from exiting a section, so it can't replace an
 exception that is already propagating. Under warnings-as-errors, the warning is raised only
 after this cleanup.

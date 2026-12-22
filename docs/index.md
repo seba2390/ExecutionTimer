@@ -48,8 +48,10 @@ scattered through your code, kept in one place and reported as a tree.
   asyncio task keeps its own nesting, and everything lands in one report.
 - **Loop counters.** Time each iteration separately, then merge the iterations back
   together in the report.
-- **Exports.** A text report, a log record, a dictionary, or a JSON document for
-  dashboards, CI artifacts or a language model.
+- **Call statistics.** The number of calls, mean, shortest and longest call, and self time
+  of every section.
+- **Exports.** Text, log record, dictionary, JSON, CSV, Markdown, HTML, flame graph, or a
+  timeline of individual calls.
 - **Small and dependable.** No dependencies, fully typed, about one microsecond of overhead
   per section, tested on Linux, macOS and Windows with Python 3.11 to 3.14, including
   free-threaded builds.

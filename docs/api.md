@@ -38,11 +38,17 @@ from execution_timer import TimerContext, get_execution_times_report
 .. autofunction:: execution_timer.get_total_category_time
 ```
 
-## JSON export
+## Exports
 
 ```{eval-rst}
 .. autofunction:: execution_timer.get_execution_times_json
 .. autofunction:: execution_timer.save_execution_timings_json
+.. autofunction:: execution_timer.get_execution_times_flamegraph
+.. autofunction:: execution_timer.get_execution_times_csv
+.. autofunction:: execution_timer.get_execution_times_markdown
+.. autofunction:: execution_timer.get_execution_times_html
+.. autofunction:: execution_timer.set_trace_recording
+.. autofunction:: execution_timer.get_execution_trace_json
 ```
 
 ## Managing timings and rules

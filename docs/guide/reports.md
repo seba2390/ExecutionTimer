@@ -46,6 +46,23 @@ Times have three decimals, in `µs`, `ms` or `s`, whichever keeps the number bel
 A 48 µs section reads `48.213 µs` rather than rounding to zero. The dictionary and JSON
 readers below return plain seconds.
 
+Pass `stats=True` to add call statistics, which tell one slow call from many fast ones:
+
+```python
+print(get_execution_times_report(stats=True))
+```
+
+```text
+Total time: 48.159 ms.
+
+load_data: 24.199 ms (50.25%) | 1 call, mean 24.199 ms, min 24.199 ms, max 24.199 ms, self 24.199 ms
+solve: 23.960 ms (49.75%) | 1 call, mean 23.960 ms, min 23.960 ms, max 23.960 ms, self 56.000 µs
+..  step: 23.904 ms (49.64%) | 2 calls, mean 11.952 ms, min 11.399 ms, max 12.505 ms, self 23.904 ms
+```
+
+Self time is the part of a section that its direct children don't cover. It's zero when
+overlapping children add up to more than the section itself.
+
 ## Logging
 
 {func}`~execution_timer.log_execution_times` logs the same report at `INFO` level, starting
@@ -77,8 +94,8 @@ instead.
 ## As a dictionary
 
 {func}`~execution_timer.get_execution_timings` returns a new dictionary keyed by section
-path. Each value is a {class}`~execution_timer.TimingReport` with the seconds and the
-category:
+path. Each value is a {class}`~execution_timer.TimingReport` with the seconds, category and
+call statistics:
 
 ```python
 from execution_timer import get_execution_timings
@@ -117,44 +134,6 @@ document = get_execution_times_json()
 path = save_execution_timings_json("timings.json")
 ```
 
-```json
-{
-  "total_time": 0.049851,
-  "total_category_time": {
-    "default": 0.024964,
-    "gpu": 0.02491,
-    "io": 0.024887
-  },
-  "sections": [
-    {
-      "name": "load_data",
-      "path": [
-        "load_data"
-      ],
-      "time": 0.024887,
-      "category": "io"
-    },
-    {
-      "name": "solve",
-      "path": [
-        "solve"
-      ],
-      "time": 0.024964,
-      "category": "default"
-    },
-    {
-      "name": "step",
-      "path": [
-        "solve",
-        "step"
-      ],
-      "time": 0.02491,
-      "category": "gpu"
-    }
-  ]
-}
-```
-
 The document has three fields. Their types are exported as
 {class}`~execution_timer.TimingsPayload` and {class}`~execution_timer.SectionRecord`.
 
@@ -165,17 +144,69 @@ The document has three fields. Their types are exported as
 : Seconds per category, counted like `get_total_category_time()`, sorted by name.
 
 `sections`
-: Every section in report order, with its own `name`, its full `path`, its `time` and its
-  `category`.
+: Every section in report order, each like this:
 
-Times are rounded to microseconds. The sections and the totals come from the same
+```json
+{
+  "name": "step",
+  "path": ["solve", "step"],
+  "time": 0.02491,
+  "category": "gpu",
+  "self_time": 0.02491,
+  "count": 2,
+  "mean": 0.012455021,
+  "min": 0.012405,
+  "max": 0.012505042
+}
+```
+
+Times are rounded to microseconds, and `mean`, `min` and `max` to nanoseconds. The sections and the totals come from the same
 snapshot, so they always agree, and the category totals use the original, unmerged
 sections even when `flatten=True` merges counter variants with different categories.
 
 The format suits dashboards and CI artifacts, and it's easy for a language model to read if
 you want help interpreting a profile.
 
+## Flame graph, tables and HTML
+
+These functions return text to write to a file or pass on:
+
+| Function | Format |
+| --- | --- |
+| {func}`~execution_timer.get_execution_times_flamegraph` | Collapsed stacks. Open the file in [speedscope](https://www.speedscope.app) to see the tree as a flame graph. |
+| {func}`~execution_timer.get_execution_times_html` | A self-contained page with a bar per section, to share or keep as a CI artifact. |
+| {func}`~execution_timer.get_execution_times_markdown` | A table for a pull request comment or CI job summary. |
+| {func}`~execution_timer.get_execution_times_csv` | One row per section, for a spreadsheet or dataframe. |
+
+```python
+from pathlib import Path
+
+from execution_timer import get_execution_times_flamegraph, get_execution_times_html
+
+Path("timings.folded").write_text(get_execution_times_flamegraph(), encoding="utf-8")
+Path("timings.html").write_text(get_execution_times_html(), encoding="utf-8")
+```
+
+## Timeline of calls
+
+The formats above show totals. To see when each call ran, and which calls overlapped,
+record a trace and open it in [Perfetto](https://ui.perfetto.dev):
+
+```python
+from execution_timer import get_execution_trace_json, set_trace_recording
+
+set_trace_recording(True)
+with TimerContext("solve"):
+    time.sleep(0.01)
+set_trace_recording(False)
+
+Path("trace.json").write_text(get_execution_trace_json(), encoding="utf-8")
+```
+
+Recording is off by default because it keeps every call in memory until
+{func}`~execution_timer.clear_execution_timings`.
+
 ## Flattening
 
-Every function on this page except the two totals takes `flatten=`. The default, `True`,
+Every function on this page except the two totals and the trace takes `flatten=`. The default, `True`,
 merges `counter` variants of a section; `False` keeps them apart. See {doc}`counters`.
