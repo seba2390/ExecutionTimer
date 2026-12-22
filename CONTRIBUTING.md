@@ -50,7 +50,7 @@ The documentation site is built with [Sphinx](https://www.sphinx-doc.org/) from 
 Markdown pages in `docs/` and the docstrings in `src/`. To build and preview it:
 
 ```bash
-uv run --group docs sphinx-build -M html docs docs/_build -W --keep-going -n
+uv run --python 3.14 --group docs sphinx-build -M html docs docs/_build -W --keep-going -n
 ```
 
 Then open `docs/_build/html/index.html`. CI builds the site on every pull request and fails
