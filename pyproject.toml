@@ -82,6 +82,10 @@ docs = [
     "sphinx-design>=0.7.0",
 ]
 
+# Only the docs tools need this: their patched versions dropped older Pythons.
+[tool.uv.dependency-groups]
+docs = { requires-python = ">=3.13" }
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers --strict-config"
