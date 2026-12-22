@@ -56,6 +56,7 @@ top-level section because `service` has no recorded time.
 ## What is and isn't included
 
 Reports include completed sections only. A section's time is added when it exits, so a
-section that is still running contributes nothing yet. Nesting rules from
+section that is still running contributes nothing yet. Until it first completes it is left
+out entirely, and its finished children appear as top-level sections. Nesting rules from
 {func}`~execution_timer.register_forbidden_nesting` survive a clear; remove them with
 {func}`~execution_timer.clear_forbidden_nesting`.

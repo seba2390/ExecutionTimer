@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-22
+
+### Fixed
+
+- Reading timings inside a section that had never completed listed it with zero time and
+  gave its finished children 0% of a zero total. Such a section is now left out, as
+  documented, and its children count as top-level. Unfinished sections discarded with a
+  warning are left out too.
+- A synchronizer that raised when a section exited replaced any exception from the timed
+  code and left the section open, so later sections nested under it. The section is now
+  recorded and closed, and the error becomes a `RuntimeWarning`. An interrupt such as
+  `KeyboardInterrupt` still propagates, after the section is closed.
+- When a paused generator held open a section with the same name as its caller's, exiting
+  the caller's section closed the generator's instead and lost the caller's time. Sections
+  are now matched by their `TimerContext` object, so one must be exited through the same
+  object that entered it.
+- Decorating a `functools.partial` of a generator function raised `AttributeError` instead
+  of the explanatory `TypeError`.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added
@@ -239,7 +258,8 @@ First public release on PyPI.
   `py.typed` marker so type checkers use the inline annotations.
 - `__version__` attribute on the package.
 
-[Unreleased]: https://github.com/seba2390/ExecutionTimer/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/seba2390/ExecutionTimer/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/seba2390/ExecutionTimer/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/seba2390/ExecutionTimer/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/seba2390/ExecutionTimer/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/seba2390/ExecutionTimer/compare/v1.0.3...v1.1.0

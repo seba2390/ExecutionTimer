@@ -69,12 +69,15 @@ class _TimesDict(TypedDict):
     sequence: int
     elapsed_time: float
     category: str
+    completed: bool
 
 
 # Per-invocation state, with a cached path and an immutable parent link:
-# ``(path, category, start_time, entry, parent)``. A plain tuple rather than a NamedTuple,
-# whose constructor runs in Python and costs more than the rest of section entry combined.
-_Frame: TypeAlias = "tuple[tuple[str, ...], str, float, _TimesDict, _Frame | None]"
+# ``(path, category, start_time, entry, parent, owner)``. The owner is the context that
+# opened the section, since names need not be unique on the stack. A plain tuple rather than
+# a NamedTuple, whose constructor runs in Python and costs more than the rest of section
+# entry combined.
+_Frame: TypeAlias = "tuple[tuple[str, ...], str, float, _TimesDict, _Frame | None, TimerContext]"
 
 
 _ACTIVE_CONTEXT: ContextVar[_Frame | None] = ContextVar("execution_timer_context", default=None)
@@ -113,11 +116,16 @@ def _ordered_by_hierarchy(keys: Iterable[tuple[str, ...]]) -> list[tuple[tuple[s
 def _top_level_time(timings: dict[tuple[str, ...], _TimesDict]) -> float:
     """Sum the sections with no recorded parent, matching the roots of ``_ordered_by_hierarchy``.
 
-    A parent goes missing when timings are cleared while it is active; its children that
-    finish afterwards are then top-level and must count toward the total.
+    A parent is missing while it is still open for the first time, or when timings are cleared
+    while it is active; its finished children are then top-level and must count toward the total.
     """
     return sum(
-        (info["elapsed_time"] for key, info in timings.items() if len(key) == 1 or key[:-1] not in timings),
+        (
+            info["elapsed_time"]
+            for key, info in timings.items()
+            if info["completed"]
+            and (len(key) == 1 or (parent := timings.get(key[:-1])) is None or not parent["completed"])
+        ),
         0.0,
     )
 
@@ -146,12 +154,17 @@ class _ExecutionTimer:
         return time.perf_counter()
 
     def snapshot(self) -> dict[tuple[str, ...], _TimesDict]:
-        """Copy the registry under the lock so readers never iterate a mutating dict."""
-        with self._lock:
-            return {key: info.copy() for key, info in self.timings.items()}
+        """Copy the completed sections under the lock so readers never iterate a mutating dict.
 
-    def start_timer(self, name: str, category: str) -> None:
-        """Start timing a section under the given name within the active context."""
+        Entries are registered on entry, to keep sections in the order they were first entered,
+        but one that has never finished has no time to report.
+        """
+        with self._lock:
+            return {key: info.copy() for key, info in self.timings.items() if info["completed"]}
+
+    def start_timer(self, owner: TimerContext) -> None:
+        """Start timing the owner's section within the active context."""
+        name, category = owner.name, owner.category
         parent = _ACTIVE_CONTEXT.get()
         full_name = (*parent[0], name) if parent is not None else (name,)
         with self._lock:
@@ -161,43 +174,67 @@ class _ExecutionTimer:
             sequence = next(self._sequence)
             entry: _TimesDict | None = self.timings.get(full_name)
             if entry is None:
-                entry = {"sequence": sequence, "elapsed_time": 0.0, "category": category}
+                entry = {"sequence": sequence, "elapsed_time": 0.0, "category": category, "completed": False}
                 self.timings[full_name] = entry
             else:
                 entry["sequence"] = sequence
                 entry["category"] = category
-        _ = _ACTIVE_CONTEXT.set((full_name, category, self.clock(), entry, parent))
+        _ = _ACTIVE_CONTEXT.set((full_name, category, self.clock(), entry, parent, owner))
 
-    def stop_timer(self, name: str) -> None:
-        """Stop timing a section and accumulate its elapsed time.
+    def stop_timer(self, owner: TimerContext) -> None:
+        """Stop timing the owner's innermost active section and accumulate its elapsed time.
 
         Never raises, unless warnings are configured as errors: an exception here would replace
-        one already propagating from the timed block. Exiting past still-active inner sections
-        (typically a suspended generator that holds one open) discards them with a warning,
-        after recording the exit, so the stack cannot stay corrupted.
+        one already propagating from the timed block. Problems are reported as warnings instead,
+        once the exit is recorded, so the stack cannot stay corrupted:
+
+        - An error from the synchronizer. The section is recorded without the wait.
+        - Exiting past still-active inner sections, typically a suspended generator that holds
+          one open. They are discarded.
+
         Exiting a section that is no longer active, such as one discarded that way when its
         generator is finally closed, does nothing.
         """
-        end_time = self.clock()
+        sync_error: Exception | None = None
+        try:
+            end_time = self.clock()
+        except Exception as error:
+            sync_error = error
+            end_time = time.perf_counter()
+        except BaseException:
+            # An interrupt while waiting must get through, but not leave the section open.
+            _ = self._close(owner, time.perf_counter())
+            raise
+        discarded = self._close(owner, end_time)
+        if sync_error is not None:
+            msg = f"The synchronizer failed when section '{owner.name}' exited: {sync_error!r}"
+            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        if discarded is not None:
+            msg = (
+                f"Section '{owner.name}' exited while '{discarded}' was still active; discarding the "
+                "unfinished inner sections. Close sections before a generator yields."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+
+    def _close(self, owner: TimerContext, end_time: float) -> str | None:
+        """Record the owner's innermost active section and make its parent the active one.
+
+        Returns the name of the active section if it was a different, unfinished one.
+        """
         active = _ACTIVE_CONTEXT.get()
         frame = active
-        while frame is not None and frame[0][-1] != name:
+        while frame is not None and frame[5] is not owner:
             frame = frame[4]
-        if frame is None:
-            return
-        _, _, start_time, entry, parent = frame
+        if frame is None or active is None:
+            return None
+        _, _, start_time, entry, parent, _ = frame
         with self._lock:
             # A clear detaches this entry from the registry. Updating the detached object
             # cannot resurrect an old sample or add it to a replacement at the same path.
             entry["elapsed_time"] += end_time - start_time
+            entry["completed"] = True
         _ = _ACTIVE_CONTEXT.set(parent)
-        if frame is not active and active is not None:
-            # Warn only once the state is consistent: warnings configured as errors raise here.
-            msg = (
-                f"Section '{name}' exited while '{active[0][-1]}' was still active; discarding the "
-                "unfinished inner sections. Close sections before a generator yields."
-            )
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        return None if frame is active else active[0][-1]
 
     def _resolve(self, *, flatten: bool) -> dict[tuple[str, ...], _TimesDict]:
         snapshot = self.snapshot()
@@ -327,14 +364,14 @@ class TimerContext:
 
     def __enter__(self) -> TimerContext:
         if not self._timer.skipping():
-            self._timer.start_timer(self.name, self.category)
+            self._timer.start_timer(self)
         return self
 
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None:
         if not self._timer.skipping():
-            self._timer.stop_timer(self.name)
+            self._timer.stop_timer(self)
 
     def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
         """Decorate a function to time its execution under this context.
@@ -348,8 +385,10 @@ class TimerContext:
                 would time only creation of the generator object, not its iteration.
         """
         if inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
+            # A functools.partial of a generator function counts as one but has no name.
+            name = getattr(func, "__qualname__", None) or repr(func)
             msg = (
-                f"Cannot decorate generator function {func.__qualname__!r}: only creating the generator "
+                f"Cannot decorate generator function {name!r}: only creating the generator "
                 "would be timed. Time the loop that consumes it, or its body between yields, with a "
                 "'with TimerContext(...)' block instead."
             )
@@ -590,6 +629,7 @@ def set_synchronizer(synchronizer: Callable[[], None] | None) -> None:
 
     Args:
         synchronizer: Called at the start and end of every timed section. ``None`` reads
-            the clock directly, the default.
+            the clock directly, the default. If it raises when a section exits, the
+            section is still recorded and the error becomes a :class:`RuntimeWarning`.
     """
     _TIMER.synchronizer = synchronizer

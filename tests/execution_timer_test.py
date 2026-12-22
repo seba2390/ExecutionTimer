@@ -434,6 +434,13 @@ class TestTimerContextDecorator:
             _ = TimerContext("agen")(numbers)
         assert raw_timings() == {}
 
+    def test_decorating_a_partial_of_a_generator_function_raises(self) -> None:
+        def numbers(limit: int) -> Generator[int]:
+            yield from range(limit)
+
+        with pytest.raises(TypeError, match=r"Cannot decorate generator function .*partial"):
+            _ = TimerContext("generator")(functools.partial(numbers, 3))
+
     def test_decorator_accepts_a_function_returning_a_generator(self) -> None:
         """Only generator *functions* are rejected; a plain function may return an iterator."""
 
@@ -1076,8 +1083,7 @@ class TestLifecycle:
         with TimerContext("after"):
             pass
         assert raw_timings()["outer",]["time"] == 3.0
-        assert raw_timings()["outer", "inner"]["time"] == 0.0
-        assert ("after",) in raw_timings()
+        assert list(raw_timings()) == [("outer",), ("after",)]
 
     def test_abandoned_generator_section_does_not_break_the_caller(self) -> None:
         def numbers() -> Generator[int]:
@@ -1093,7 +1099,7 @@ class TestLifecycle:
         paused.close()
         with TimerContext("after"):
             pass
-        assert list(raw_timings()) == [("caller",), ("caller", "generator"), ("after",)]
+        assert list(raw_timings()) == [("caller",), ("after",)]
 
     def test_warnings_as_errors_still_record_and_unwind_before_raising(self) -> None:
         def numbers() -> Generator[int]:
@@ -1110,7 +1116,38 @@ class TestLifecycle:
         with TimerContext("after"):
             pass
         assert raw_timings()["caller",]["time"] == 3.0
-        assert list(raw_timings()) == [("caller",), ("caller", "generator"), ("after",)]
+        assert list(raw_timings()) == [("caller",), ("after",)]
+
+    def test_paused_generator_section_with_the_callers_name_does_not_take_its_exit(self) -> None:
+        def numbers() -> Generator[int]:
+            with TimerContext("work"):
+                yield 1
+
+        paused = numbers()
+        with patch.object(time, "perf_counter", side_effect=[0, 1, 3, 10, 11, 14]):
+            with pytest.warns(RuntimeWarning, match="'work' exited while 'work'"), TimerContext("work"):
+                _ = next(paused)
+            assert raw_timings() == {("work",): {"time": 3.0, "category": DEFAULT_CATEGORY}}
+            # Closing the generator inside another section of that name must not end it early.
+            with TimerContext("work"):
+                paused.close()
+        assert raw_timings() == {("work",): {"time": 7.0, "category": DEFAULT_CATEGORY}}
+
+    @pytest.mark.parametrize("flatten", [True, False])
+    def test_reports_inside_an_open_section_cover_its_finished_children(self, flatten: bool) -> None:
+        with patch.object(time, "perf_counter", side_effect=[0, 1, 3, 5]):
+            with TimerContext("parent", category="cpu"):
+                with TimerContext("child", category="cpu"):
+                    pass
+                assert get_execution_times_report(flatten=flatten) == (
+                    "Total time: 2.000 s.\n\nchild: 2.000 s (100.00%)"
+                )
+                assert list(get_execution_timings(flatten=flatten)) == [("parent", "child")]
+                assert get_total_time() == 2.0
+                assert get_total_category_time("cpu") == 2.0
+            # Once finished, the parent is listed first again.
+            assert list(get_execution_timings(flatten=flatten)) == [("parent",), ("parent", "child")]
+            assert get_total_time() == 5.0
 
     def test_exiting_a_section_that_is_not_active_leaves_the_stack_intact(self) -> None:
         with TimerContext("outer"):
@@ -1320,3 +1357,42 @@ class TestSynchronizer:
         with TimerContext("skipped"):
             pass
         assert events == []
+
+    def test_error_on_exit_is_a_warning_and_keeps_the_exception_from_the_body(self) -> None:
+        def fail() -> None:
+            raise OSError("device lost")
+
+        with (
+            pytest.warns(RuntimeWarning, match=r"synchronizer failed when section 'gpu' exited: .*device lost"),
+            pytest.raises(KeyError, match="from the body"),
+            TimerContext("gpu"),
+        ):
+            set_synchronizer(fail)
+            raise KeyError("from the body")
+        set_synchronizer(None)
+        with TimerContext("after"):
+            pass
+        assert list(raw_timings()) == [("gpu",), ("after",)]
+
+    def test_interrupt_on_exit_propagates_after_closing_the_section(self) -> None:
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt), TimerContext("gpu"):
+            set_synchronizer(interrupt)
+        set_synchronizer(None)
+        with TimerContext("after"):
+            pass
+        assert list(raw_timings()) == [("gpu",), ("after",)]
+
+    def test_error_on_entry_propagates_and_records_nothing(self) -> None:
+        def fail() -> None:
+            raise OSError("device lost")
+
+        set_synchronizer(fail)
+        with pytest.raises(OSError, match="device lost"), TimerContext("gpu"):
+            pass
+        set_synchronizer(None)
+        with TimerContext("after"):
+            pass
+        assert list(raw_timings()) == [("after",)]

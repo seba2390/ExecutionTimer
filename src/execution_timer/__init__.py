@@ -20,7 +20,7 @@ from execution_timer._timer import (
     set_synchronizer,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 __all__ = [
     "DEFAULT_CATEGORY",
