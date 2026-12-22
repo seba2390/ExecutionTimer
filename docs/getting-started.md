@@ -142,7 +142,7 @@ Besides the text report, you can get the timings as data:
 from execution_timer import get_execution_timings, get_total_time, log_execution_times
 
 get_total_time()  # seconds across all top-level sections
-get_execution_timings()  # {("pipeline", "load"): {"time": 0.02, "category": "default"}, ...}
+get_execution_timings()  # {("pipeline", "load"): {"time": 0.02, "count": 1, ...}, ...}
 log_execution_times()  # the report, logged at INFO level
 ```
 

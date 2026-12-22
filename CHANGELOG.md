@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.1] - 2026-12-22
 
+### Added
+
+- Call statistics for every section: `count`, `mean`, `min`, `max` and `self_time`, the
+  part not covered by its children. They are new keys in `get_execution_timings()` and the
+  JSON export, and `stats=True` adds them to the text report and log.
+- `get_execution_times_flamegraph()`: collapsed stacks for speedscope or `flamegraph.pl`.
+- `get_execution_times_html()`, `get_execution_times_markdown()` and
+  `get_execution_times_csv()`.
+- `set_trace_recording(enabled)` and `get_execution_trace_json()`: a timeline of individual
+  calls for Perfetto or `chrome://tracing`. Off by default.
+
 ### Fixed
 
 - Reading timings inside a section that had never completed listed it with zero time and

@@ -3,8 +3,10 @@
 import asyncio
 import builtins
 import contextvars
+import csv
 import functools
 import inspect
+import io
 import json
 import logging
 import sys
@@ -27,9 +29,14 @@ from execution_timer import (
     TimingsPayload,
     clear_execution_timings,
     clear_forbidden_nesting,
+    get_execution_times_csv,
+    get_execution_times_flamegraph,
+    get_execution_times_html,
     get_execution_times_json,
+    get_execution_times_markdown,
     get_execution_times_report,
     get_execution_timings,
+    get_execution_trace_json,
     get_total_category_time,
     get_total_time,
     log_execution_times,
@@ -37,6 +44,7 @@ from execution_timer import (
     save_execution_timings_json,
     set_skip_condition,
     set_synchronizer,
+    set_trace_recording,
 )
 
 P = ParamSpec("P")
@@ -53,13 +61,19 @@ def reset_timer() -> Iterator[None]:
     clear_forbidden_nesting()
     set_skip_condition(None)
     set_synchronizer(None)
+    set_trace_recording(False)
     yield
     set_skip_condition(None)
     set_synchronizer(None)
+    set_trace_recording(False)
 
 
 def raw_timings() -> dict[tuple[str, ...], TimingReport]:
     return get_execution_timings(flatten=False)
+
+
+def raw_times() -> dict[tuple[str, ...], tuple[float, str]]:
+    return {path: (report["time"], report["category"]) for path, report in raw_timings().items()}
 
 
 class TestSingleAndNestedContexts:
@@ -748,7 +762,7 @@ class TestStackedAsyncDecorator:
         with patch.object(time, "perf_counter", side_effect=[0, 1, 1, 5]):
             asyncio.run(work())
 
-        assert raw_timings() == {("stacked",): {"time": 5, "category": DEFAULT_CATEGORY}}
+        assert raw_times() == {("stacked",): (5, DEFAULT_CATEGORY)}
 
     def test_real_await_is_covered(self) -> None:
         @TimerContext("stacked")
@@ -932,7 +946,7 @@ class TestRegressions:
         with patch.object(time, "perf_counter", side_effect=lambda: now):
             asyncio.run(main())
 
-        assert raw_timings() == {("shared",): {"time": 7.0 if clear_between_calls else 12.0, "category": "default"}}
+        assert raw_times() == {("shared",): (7.0 if clear_between_calls else 12.0, "default")}
 
     def test_overlapping_thread_decorator_calls_accumulate_each_duration(self) -> None:
         now = 0.0
@@ -1011,7 +1025,19 @@ class TestRegressions:
         with patch.object(builtins, "round", side_effect=clear_while_formatting):
             payload = cast(TimingsPayload, json.loads(get_execution_times_json(flatten=flatten)))
 
-        assert payload["sections"] == [{"name": "section", "path": ["section"], "time": 2.0, "category": "cpu"}]
+        assert payload["sections"] == [
+            {
+                "name": "section",
+                "path": ["section"],
+                "time": 2.0,
+                "category": "cpu",
+                "self_time": 2.0,
+                "count": 1,
+                "mean": 2.0,
+                "min": 2.0,
+                "max": 2.0,
+            }
+        ]
         assert payload["total_time"] == 2.0
         assert payload["total_category_time"] == {"cpu": 2.0}
 
@@ -1036,9 +1062,9 @@ class TestLifecycle:
         context = TimerContext("recursive")
         with patch.object(time, "perf_counter", side_effect=[0, 1, 3, 7]), context, context:
             pass
-        assert raw_timings() == {
-            ("recursive",): {"time": 7.0, "category": "default"},
-            ("recursive", "recursive"): {"time": 2.0, "category": "default"},
+        assert raw_times() == {
+            ("recursive",): (7.0, "default"),
+            ("recursive", "recursive"): (2.0, "default"),
         }
 
     def test_recursive_decorator_preserves_arguments_and_hierarchy(self) -> None:
@@ -1127,11 +1153,11 @@ class TestLifecycle:
         with patch.object(time, "perf_counter", side_effect=[0, 1, 3, 10, 11, 14]):
             with pytest.warns(RuntimeWarning, match="'work' exited while 'work'"), TimerContext("work"):
                 _ = next(paused)
-            assert raw_timings() == {("work",): {"time": 3.0, "category": DEFAULT_CATEGORY}}
+            assert raw_times() == {("work",): (3.0, DEFAULT_CATEGORY)}
             # Closing the generator inside another section of that name must not end it early.
             with TimerContext("work"):
                 paused.close()
-        assert raw_timings() == {("work",): {"time": 7.0, "category": DEFAULT_CATEGORY}}
+        assert raw_times() == {("work",): (7.0, DEFAULT_CATEGORY)}
 
     @pytest.mark.parametrize("flatten", [True, False])
     def test_reports_inside_an_open_section_cover_its_finished_children(self, flatten: bool) -> None:
@@ -1241,7 +1267,7 @@ class TestSnapshotSemantics:
         report["section",]["time"] = -1
         report["section",]["category"] = "changed"
         report.clear()
-        assert raw_timings() == {("section",): {"time": 2.0, "category": "default"}}
+        assert raw_times() == {("section",): (2.0, "default")}
 
     @pytest.mark.parametrize("flatten", [False, True])
     def test_json_category_totals_exclude_matching_ancestors_across_other_categories(self, flatten: bool) -> None:
@@ -1396,3 +1422,240 @@ class TestSynchronizer:
         with TimerContext("after"):
             pass
         assert list(raw_timings()) == [("after",)]
+
+
+class TestCallStatistics:
+    def test_repeated_calls_track_count_mean_min_and_max(self) -> None:
+        with patch.object(time, "perf_counter", side_effect=[0, 2, 10, 17, 20, 23]):
+            for _ in range(3):
+                with TimerContext("work"):
+                    pass
+        assert raw_timings()["work",] == {
+            "time": 12.0,
+            "category": DEFAULT_CATEGORY,
+            "self_time": 12.0,
+            "count": 3,
+            "mean": 4.0,
+            "min": 2.0,
+            "max": 7.0,
+        }
+
+    def test_flattening_combines_the_statistics_of_counter_variants(self) -> None:
+        with patch.object(time, "perf_counter", side_effect=[0, 5, 10, 11]):
+            for i in range(2):
+                with TimerContext("step", counter=i):
+                    pass
+        step = get_execution_timings()["step",]
+        assert (step["count"], step["mean"], step["min"], step["max"]) == (2, 3.0, 1.0, 5.0)
+
+    def test_self_time_excludes_direct_children_only(self) -> None:
+        with (
+            patch.object(time, "perf_counter", side_effect=[0, 1, 2, 5, 7, 10]),
+            TimerContext("a"),
+            TimerContext("b"),
+            TimerContext("c"),
+        ):
+            pass
+        assert [report["self_time"] for report in raw_timings().values()] == [4.0, 3.0, 3.0]
+
+    def test_self_time_is_zero_when_overlapping_children_exceed_the_parent(self) -> None:
+        first, second = TimerContext("child"), TimerContext("child")
+        with patch.object(time, "perf_counter", side_effect=[0, 0, 0, 5, 5, 6]), TimerContext("parent"):
+            contexts = [contextvars.copy_context() for _ in range(2)]
+            _ = contexts[0].run(first.__enter__)
+            _ = contexts[1].run(second.__enter__)
+            contexts[0].run(first.__exit__, None, None, None)
+            contexts[1].run(second.__exit__, None, None, None)
+        assert raw_timings()["parent", "child"]["time"] == 10.0
+        assert raw_timings()["parent",]["self_time"] == 0.0
+
+    def test_stacked_async_decorator_counts_one_call_including_its_creation(self) -> None:
+        @TimerContext("stacked")
+        @passthrough
+        async def work() -> None:
+            await asyncio.sleep(0)
+
+        async def main() -> None:
+            await work()
+            await work()
+
+        with patch.object(time, "perf_counter", side_effect=[0, 1, 1, 5, 10, 12, 12, 13]):
+            asyncio.run(main())
+        stacked = raw_timings()["stacked",]
+        assert (stacked["time"], stacked["count"], stacked["min"], stacked["max"]) == (8.0, 2, 3.0, 5.0)
+
+    def test_skipped_stacked_async_decorator_records_nothing(self) -> None:
+        @TimerContext("stacked")
+        @passthrough
+        async def work() -> int:
+            return 7
+
+        set_skip_condition(lambda: True)
+        assert asyncio.run(work()) == 7
+        assert raw_timings() == {}
+
+    def test_text_report_shows_statistics_on_request(self, caplog: pytest.LogCaptureFixture) -> None:
+        with patch.object(time, "perf_counter", side_effect=[0, 1, 2, 4, 5, 10]), TimerContext("outer"):
+            for _ in range(2):
+                with TimerContext("inner"):
+                    pass
+        expected = (
+            "Total time: 10.000 s.\n\n"
+            "outer: 10.000 s (100.00%) | 1 call, mean 10.000 s, min 10.000 s, max 10.000 s, self 8.000 s\n"
+            "..  inner: 2.000 s (20.00%) | 2 calls, mean 1.000 s, min 1.000 s, max 1.000 s, self 2.000 s"
+        )
+        assert get_execution_times_report(stats=True) == expected
+        with caplog.at_level(logging.INFO):
+            log_execution_times(stats=True)
+        assert expected in caplog.text
+
+
+def record_example() -> None:
+    """``solve`` takes 4 s, 3 s of it in two ``step`` calls."""
+    with patch.object(time, "perf_counter", side_effect=[0, 0, 1, 1, 3, 4]), TimerContext("solve"):
+        for i in range(2):
+            with TimerContext("step", category="gpu", counter=i):
+                pass
+
+
+class TestTextExports:
+    def test_flamegraph_lists_self_time_per_stack(self) -> None:
+        record_example()
+        assert get_execution_times_flamegraph() == "solve 1000000\nsolve;step 3000000\n"
+        assert get_execution_times_flamegraph(flatten=False) == (
+            "solve 1000000\nsolve;step[0] 1000000\nsolve;step[1] 2000000\n"
+        )
+
+    def test_flamegraph_keeps_separators_in_names_apart_and_omits_zeros(self) -> None:
+        with patch.object(time, "perf_counter", side_effect=[0, 0, 1, 1]), TimerContext("zero"), TimerContext("a;b\nc"):
+            pass
+        assert get_execution_times_flamegraph() == "zero;a:b c 1000000\n"
+
+    def test_csv_round_trips_awkward_names(self) -> None:
+        record_example()
+        with patch.object(time, "perf_counter", side_effect=[0, 4]), TimerContext('say "hi", twice'):
+            pass
+        rows = list(csv.reader(io.StringIO(get_execution_times_csv())))
+        assert rows == [
+            ["path", "category", "time", "percent", "self_time", "count", "mean", "min", "max"],
+            ["solve", "default", "4.0", "50.0", "1.0", "1", "4.0", "4.0", "4.0"],
+            ["solve/step", "gpu", "3.0", "37.5", "3.0", "2", "1.5", "1.0", "2.0"],
+            ['say "hi", twice', "default", "4.0", "50.0", "4.0", "1", "4.0", "4.0", "4.0"],
+        ]
+
+    def test_markdown_indents_children_and_escapes_names(self) -> None:
+        with (
+            patch.object(time, "perf_counter", side_effect=[0, 1, 2, 4]),
+            TimerContext("__init__"),
+            TimerContext("a|b"),
+        ):
+            pass
+        assert get_execution_times_markdown() == (
+            "| Section | Time | Share | Self | Calls | Mean | Min | Max |\n"
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+            "| \\_\\_init\\_\\_ | 4.000 s | 100.00% | 3.000 s | 1 | 4.000 s | 4.000 s | 4.000 s |\n"
+            "| &emsp;a\\|b | 1.000 s | 25.00% | 1.000 s | 1 | 1.000 s | 1.000 s | 1.000 s |\n"
+        )
+
+    def test_html_is_self_contained_and_escapes_names(self) -> None:
+        with (
+            patch.object(time, "perf_counter", side_effect=[0, 1, 2, 4]),
+            TimerContext("outer"),
+            TimerContext("<script>", category="a&b"),
+        ):
+            pass
+        page = get_execution_times_html()
+        assert page.startswith("<!DOCTYPE html>")
+        assert "Total time: 4.000 s" in page
+        assert "&lt;script&gt;" in page
+        assert "a&amp;b" in page
+        assert "width:25.00%" in page
+        assert "<script" not in page
+        assert "http" not in page
+
+    def test_exports_without_timings(self) -> None:
+        assert get_execution_times_flamegraph() == ""
+        assert get_execution_times_markdown() == ""
+        assert get_execution_times_csv() == "path,category,time,percent,self_time,count,mean,min,max\n"
+        assert "No timings recorded." in get_execution_times_html()
+        assert trace() == {}
+
+
+def trace() -> dict[str, list[tuple[str, float, float]]]:
+    """Read the trace as ``{track name: [(section, start, duration), ...]}`` in microseconds."""
+    document = cast(dict[str, list[dict[str, object]]], json.loads(get_execution_trace_json()))
+    tracks: dict[object, tuple[str, list[tuple[str, float, float]]]] = {}
+    for event in document["traceEvents"]:
+        if event["ph"] == "M":
+            tracks[event["tid"]] = (cast(dict[str, str], event["args"])["name"], [])
+        else:
+            tracks[event["tid"]][1].append(
+                (cast(str, event["name"]), cast(float, event["ts"]), cast(float, event["dur"]))
+            )
+    return dict(tracks.values())
+
+
+class TestTrace:
+    def test_calls_are_recorded_only_while_enabled(self) -> None:
+        with TimerContext("before"):
+            pass
+        set_trace_recording(True)
+        with patch.object(time, "perf_counter", side_effect=[5, 6, 8, 9]), TimerContext("outer"), TimerContext("inner"):
+            pass
+        set_trace_recording(False)
+        with TimerContext("after"):
+            pass
+        assert trace() == {"Main thread": [("outer", 0.0, 4e6), ("inner", 1e6, 2e6)]}
+        assert len(raw_timings()) == 4
+
+    def test_clear_drops_recorded_and_open_calls(self) -> None:
+        set_trace_recording(True)
+        with TimerContext("open"):
+            with TimerContext("done"):
+                pass
+            clear_execution_timings()
+            with TimerContext("later"):
+                pass
+        assert [name for name, _, _ in trace()["Main thread"]] == ["later"]
+
+    def test_overlapping_calls_get_their_own_tracks_with_their_children(self) -> None:
+        set_trace_recording(True)
+
+        def enter(context: contextvars.Context, name: str) -> TimerContext:
+            return context.run(TimerContext(name).__enter__)
+
+        def leave(context: contextvars.Context, timer: TimerContext) -> None:
+            context.run(timer.__exit__, None, None, None)
+
+        # Two tasks of the same name overlap, and so do their children.
+        with patch.object(time, "perf_counter", side_effect=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]):
+            with TimerContext("main"):
+                first, second = contextvars.copy_context(), contextvars.copy_context()
+                task1, task2 = enter(first, "task"), enter(second, "task")
+                fetch1, fetch2 = enter(first, "fetch"), enter(second, "fetch")
+                leave(first, fetch1)
+                leave(first, task1)
+                leave(second, fetch2)
+                leave(second, task2)
+            with TimerContext("next"):
+                pass
+        assert trace() == {
+            "Main thread": [("main", 0.0, 9e6), ("task", 1e6, 5e6), ("fetch", 3e6, 2e6), ("next", 10e6, 1e6)],
+            "Main thread, overlapping 2": [("task", 2e6, 6e6), ("fetch", 4e6, 3e6)],
+        }
+
+    def test_other_threads_get_their_own_track(self) -> None:
+        set_trace_recording(True)
+
+        def work() -> None:
+            with TimerContext("work"):
+                pass
+
+        with TimerContext("main"):
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(work,))
+            thread.start()
+            thread.join()
+        assert {track: [name for name, _, _ in calls] for track, calls in trace().items()} == {
+            "Main thread": ["main"],
+            "Thread 2": ["work"],
+        }

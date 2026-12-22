@@ -12,6 +12,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import threading
 import time
 import warnings
@@ -20,7 +21,7 @@ from contextvars import ContextVar
 from itertools import count
 from pathlib import Path
 from types import TracebackType
-from typing import Final, ParamSpec, TypeAlias, TypedDict, TypeVar, cast
+from typing import Final, NamedTuple, ParamSpec, TypeAlias, TypedDict, TypeVar, cast
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -39,6 +40,16 @@ class TimingReport(TypedDict):
     """Accumulated elapsed seconds."""
     category: str
     """The section's category."""
+    self_time: float
+    """Seconds not covered by the section's direct children. Zero if they overlap enough to exceed it."""
+    count: int
+    """Number of completed calls."""
+    mean: float
+    """Average seconds per call."""
+    min: float
+    """Seconds of the shortest call."""
+    max: float
+    """Seconds of the longest call."""
 
 
 class SectionRecord(TypedDict):
@@ -52,6 +63,16 @@ class SectionRecord(TypedDict):
     """Accumulated elapsed seconds, rounded to microseconds."""
     category: str
     """The section's category."""
+    self_time: float
+    """Seconds not covered by direct children, rounded to microseconds."""
+    count: int
+    """Number of completed calls."""
+    mean: float
+    """Average seconds per call, rounded to nanoseconds like ``min`` and ``max``."""
+    min: float
+    """Seconds of the shortest call."""
+    max: float
+    """Seconds of the longest call."""
 
 
 class TimingsPayload(TypedDict):
@@ -69,15 +90,38 @@ class _TimesDict(TypedDict):
     sequence: int
     elapsed_time: float
     category: str
-    completed: bool
+    count: int
+    min: float
+    max: float
+
+
+class SectionRow(NamedTuple):
+    """One line of a report: a section, its depth in the tree and its numbers."""
+
+    path: tuple[str, ...]
+    depth: int
+    report: TimingReport
+
+
+class TraceEvent(NamedTuple):
+    """One recorded call. The ids tell apart overlapping calls that share a path."""
+
+    path: tuple[str, ...]
+    category: str
+    start: float
+    end: float
+    thread: int
+    call_id: int
+    parent_id: int | None
 
 
 # Per-invocation state, with a cached path and an immutable parent link:
-# ``(path, category, start_time, entry, parent, owner)``. The owner is the context that
-# opened the section, since names need not be unique on the stack. A plain tuple rather than
-# a NamedTuple, whose constructor runs in Python and costs more than the rest of section
-# entry combined.
-_Frame: TypeAlias = "tuple[tuple[str, ...], str, float, _TimesDict, _Frame | None, TimerContext]"
+# ``(path, category, start_time, entry, parent, owner, credit)``. The owner is the context
+# that opened the section, since names need not be unique on the stack. The credit is time
+# already spent on the call before the section opened. A plain tuple rather than a
+# NamedTuple, whose constructor runs in Python and costs more than the rest of section entry
+# combined.
+_Frame: TypeAlias = "tuple[tuple[str, ...], str, float, _TimesDict, _Frame | None, TimerContext, float]"
 
 
 _ACTIVE_CONTEXT: ContextVar[_Frame | None] = ContextVar("execution_timer_context", default=None)
@@ -123,15 +167,49 @@ def _top_level_time(timings: dict[tuple[str, ...], _TimesDict]) -> float:
         (
             info["elapsed_time"]
             for key, info in timings.items()
-            if info["completed"]
-            and (len(key) == 1 or (parent := timings.get(key[:-1])) is None or not parent["completed"])
+            if info["count"] and (len(key) == 1 or (parent := timings.get(key[:-1])) is None or not parent["count"])
         ),
         0.0,
     )
 
 
+def _new_entry(sequence: int, category: str) -> _TimesDict:
+    return {
+        "sequence": sequence,
+        "elapsed_time": 0.0,
+        "category": category,
+        "count": 0,
+        "min": math.inf,
+        "max": 0.0,
+    }
+
+
+def _to_reports(timings: dict[tuple[str, ...], _TimesDict]) -> dict[tuple[str, ...], TimingReport]:
+    """Turn completed entries into public reports, deriving each section's mean and self time."""
+    children_time: dict[tuple[str, ...], float] = {}
+    for key, info in timings.items():
+        children_time[key[:-1]] = children_time.get(key[:-1], 0.0) + info["elapsed_time"]
+    return {
+        key: {
+            "time": info["elapsed_time"],
+            "category": info["category"],
+            "self_time": max(0.0, info["elapsed_time"] - children_time.get(key, 0.0)),
+            "count": info["count"],
+            "mean": info["elapsed_time"] / info["count"],
+            "min": info["min"],
+            "max": info["max"],
+        }
+        for key, info in timings.items()
+    }
+
+
+def _to_rows(timings: dict[tuple[str, ...], _TimesDict]) -> list[SectionRow]:
+    reports = _to_reports(timings)
+    return [SectionRow(key, depth, reports[key]) for key, depth in _ordered_by_hierarchy(timings)]
+
+
 class _ExecutionTimer:
-    """Registry of named, nestable timing sections, shared through ``_TIMER``."""
+    """Registry of named, nestable timing sections, shared through ``TIMER``."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
@@ -140,6 +218,8 @@ class _ExecutionTimer:
         self._sequence: Iterator[int] = count()
         self.skip_condition: Callable[[], bool] | None = None
         self.synchronizer: Callable[[], None] | None = None
+        self.tracing: bool = False
+        self._calls: list[tuple[_Frame, float, int]] = []
 
     def skipping(self) -> bool:
         """Whether sections are currently entered and exited without being timed."""
@@ -160,10 +240,13 @@ class _ExecutionTimer:
         but one that has never finished has no time to report.
         """
         with self._lock:
-            return {key: info.copy() for key, info in self.timings.items() if info["completed"]}
+            return {key: info.copy() for key, info in self.timings.items() if info["count"]}
 
-    def start_timer(self, owner: TimerContext) -> None:
-        """Start timing the owner's section within the active context."""
+    def start_timer(self, owner: TimerContext, credit: float = 0.0) -> None:
+        """Start timing the owner's section within the active context.
+
+        The credit, in seconds, is added to this call's elapsed time.
+        """
         name, category = owner.name, owner.category
         parent = _ACTIVE_CONTEXT.get()
         full_name = (*parent[0], name) if parent is not None else (name,)
@@ -174,12 +257,12 @@ class _ExecutionTimer:
             sequence = next(self._sequence)
             entry: _TimesDict | None = self.timings.get(full_name)
             if entry is None:
-                entry = {"sequence": sequence, "elapsed_time": 0.0, "category": category, "completed": False}
+                entry = _new_entry(sequence, category)
                 self.timings[full_name] = entry
             else:
                 entry["sequence"] = sequence
                 entry["category"] = category
-        _ = _ACTIVE_CONTEXT.set((full_name, category, self.clock(), entry, parent, owner))
+        _ = _ACTIVE_CONTEXT.set((full_name, category, self.clock(), entry, parent, owner, credit))
 
     def stop_timer(self, owner: TimerContext) -> None:
         """Stop timing the owner's innermost active section and accumulate its elapsed time.
@@ -216,6 +299,19 @@ class _ExecutionTimer:
             )
             warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
+    def defer(self, owner: TimerContext) -> _TimesDict:
+        """Send the time of the owner's active section to a separate entry, and return that entry.
+
+        Lets one call that is timed in two parts count once: the second part starts with the
+        first part's time as its credit.
+        """
+        deferred = _new_entry(0, owner.category)
+        active = _ACTIVE_CONTEXT.get()
+        if active is not None and active[5] is owner and not self.skipping():
+            path, category, start_time, _, parent, _, credit = active
+            _ = _ACTIVE_CONTEXT.set((path, category, start_time, deferred, parent, owner, credit))
+        return deferred
+
     def _close(self, owner: TimerContext, end_time: float) -> str | None:
         """Record the owner's innermost active section and make its parent the active one.
 
@@ -227,34 +323,54 @@ class _ExecutionTimer:
             frame = frame[4]
         if frame is None or active is None:
             return None
-        _, _, start_time, entry, parent, _ = frame
+        path, _, start_time, entry, parent, _, credit = frame
+        elapsed_time = end_time - start_time + credit
         with self._lock:
             # A clear detaches this entry from the registry. Updating the detached object
             # cannot resurrect an old sample or add it to a replacement at the same path.
-            entry["elapsed_time"] += end_time - start_time
-            entry["completed"] = True
+            entry["elapsed_time"] += elapsed_time
+            entry["count"] += 1
+            if elapsed_time < entry["min"]:
+                entry["min"] = elapsed_time
+            if elapsed_time > entry["max"]:
+                entry["max"] = elapsed_time
+            if self.tracing and self.timings.get(path) is entry:
+                self._calls.append((frame, end_time, threading.get_ident()))
         _ = _ACTIVE_CONTEXT.set(parent)
         return None if frame is active else active[0][-1]
 
-    def _resolve(self, *, flatten: bool) -> dict[tuple[str, ...], _TimesDict]:
+    def section_rows(self, *, flatten: bool = True) -> tuple[float, list[SectionRow]]:
+        """Return the total time and every section in report order, from one snapshot."""
         snapshot = self.snapshot()
-        return _flatten(snapshot) if flatten else snapshot
-
-    def report_timings(self, *, flatten: bool = True) -> str:
-        """Build a report of all sections with duration and percentage of total time."""
-        snapshot = self.snapshot()
-        if not snapshot:
-            return ""
-
         # Total the unflattened paths, like get_total_time and the JSON export.
-        total_time = _top_level_time(snapshot)
-        timings = _flatten(snapshot) if flatten else snapshot
-        report = [f"Total time: {_format_duration(total_time)}.\n"]
-        for key, depth in _ordered_by_hierarchy(timings):
-            elapsed_time = timings[key]["elapsed_time"]
-            percentage = (elapsed_time / total_time) * 100 if total_time else 0.0
-            report.append(f"{'..  ' * depth}{key[-1]}: {_format_duration(elapsed_time)} ({percentage:.2f}%)")
-        return "\n".join(report)
+        return _top_level_time(snapshot), _to_rows(_flatten(snapshot) if flatten else snapshot)
+
+    def trace_events(self) -> list[TraceEvent]:
+        """Return every call recorded while tracing."""
+        with self._lock:
+            calls = self._calls.copy()
+        return [
+            TraceEvent(frame[0], frame[1], frame[2], end, thread, id(frame), None if frame[4] is None else id(frame[4]))
+            for frame, end, thread in calls
+        ]
+
+    def report_timings(self, *, flatten: bool = True, stats: bool = False) -> str:
+        """Build a report of all sections with duration and percentage of total time."""
+        total_time, rows = self.section_rows(flatten=flatten)
+        if not rows:
+            return ""
+        lines = [f"Total time: {format_duration(total_time)}.\n"]
+        for path, depth, report in rows:
+            share = percentage(report["time"], total_time)
+            line = f"{'..  ' * depth}{path[-1]}: {format_duration(report['time'])} ({share:.2f}%)"
+            if stats:
+                calls = "1 call" if report["count"] == 1 else f"{report['count']} calls"
+                line += (
+                    f" | {calls}, mean {format_duration(report['mean'])}, min {format_duration(report['min'])}, "
+                    f"max {format_duration(report['max'])}, self {format_duration(report['self_time'])}"
+                )
+            lines.append(line)
+        return "\n".join(lines)
 
     def compute_total_time(self) -> float:
         """Compute total elapsed time across all top-level sections."""
@@ -273,14 +389,15 @@ class _ExecutionTimer:
         return total_time
 
     def get_execution_timings(self, *, flatten: bool = True) -> dict[tuple[str, ...], TimingReport]:
-        """Return elapsed seconds and category for every recorded section."""
-        timings = self._resolve(flatten=flatten)
-        return {key: {"time": info["elapsed_time"], "category": info["category"]} for key, info in timings.items()}
+        """Return the numbers for every recorded section."""
+        snapshot = self.snapshot()
+        return _to_reports(_flatten(snapshot) if flatten else snapshot)
 
     def clear(self) -> None:
-        """Drop every recorded section."""
+        """Drop every recorded section and traced call."""
         with self._lock:
             self.timings.clear()
+            self._calls.clear()
 
     def register_forbidden_nesting(self, outer: str, inner: str) -> None:
         with self._lock:
@@ -291,10 +408,15 @@ class _ExecutionTimer:
             self.forbidden_nesting.clear()
 
 
-_TIMER: Final = _ExecutionTimer()
+TIMER: Final = _ExecutionTimer()
 
 
-def _format_duration(seconds: float) -> str:
+def percentage(part: float, total: float) -> float:
+    """Percentage of the total, or zero if nothing took measurable time."""
+    return part / total * 100 if total else 0.0
+
+
+def format_duration(seconds: float) -> str:
     """Format seconds with three decimals in the largest of µs, ms and s that stays below 1000.
 
     The unit is chosen after rounding, so 999.9996 µs reads ``1.000 ms`` rather than
@@ -317,6 +439,9 @@ def _flatten(timings: dict[tuple[str, ...], _TimesDict]) -> dict[tuple[str, ...]
             flat_map[flat_key] = info.copy()
         else:
             existing["elapsed_time"] += info["elapsed_time"]
+            existing["count"] += info["count"]
+            existing["min"] = min(existing["min"], info["min"])
+            existing["max"] = max(existing["max"], info["max"])
             if info["sequence"] > existing["sequence"]:
                 existing["category"] = info["category"]
                 existing["sequence"] = info["sequence"]
@@ -360,7 +485,7 @@ class TimerContext:
     def __init__(self, name: str, category: str = DEFAULT_CATEGORY, counter: int | None = None) -> None:
         self.name: str = _build_name_with_counter(name, counter)
         self.category: str = category
-        self._timer: _ExecutionTimer = _TIMER
+        self._timer: _ExecutionTimer = TIMER
 
     def __enter__(self) -> TimerContext:
         if not self._timer.skipping():
@@ -403,18 +528,24 @@ class TimerContext:
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             with self:
                 result = func(*args, **kwargs)
-            if inspect.iscoroutine(result):
-                # A decorator between this one and an ``async def`` hides the coroutine function,
-                # so the call above only created the coroutine. Time awaiting it as well.
-                return cast("R", self._time_await(result))
+                if inspect.iscoroutine(result):
+                    # A decorator between this one and an ``async def`` hides the coroutine
+                    # function, so the call above only created the coroutine. Time awaiting it
+                    # as well, as part of the same call.
+                    return cast("R", self._time_await(result, self._timer.defer(self)))
             return result
 
         return wrapper
 
-    async def _time_await(self, coroutine: Coroutine[object, object, T]) -> T:
-        """Await a coroutine that was created outside this context, timing the whole await."""
-        with self:
+    async def _time_await(self, coroutine: Coroutine[object, object, T], creation: _TimesDict) -> T:
+        """Await a coroutine, timing the whole await plus the time already spent creating it."""
+        if not self._timer.skipping():
+            self._timer.start_timer(self, credit=creation["elapsed_time"])
+        try:
             return await coroutine
+        finally:
+            if not self._timer.skipping():
+                self._timer.stop_timer(self)
 
     def _wrap_async(self, func: Callable[P, Coroutine[object, object, T]]) -> Callable[P, Coroutine[object, object, T]]:
         """Wrap a coroutine function so the timing spans the whole await."""
@@ -444,7 +575,7 @@ def _basic_name_without_counter(name: str) -> str:
     return name
 
 
-def get_execution_times_report(*, flatten: bool = True) -> str:
+def get_execution_times_report(*, flatten: bool = True, stats: bool = False) -> str:
     """Get a formatted, indented report of all recorded sections.
 
     Each line shows a section's accumulated time and its share of the total time.
@@ -453,14 +584,16 @@ def get_execution_times_report(*, flatten: bool = True) -> str:
 
     Args:
         flatten: Merge ``counter`` variants such as ``step[0]`` and ``step[1]`` into ``step``.
+        stats: Add each section's number of calls, their mean, shortest and longest time, and
+            its self time: the part not covered by its children.
 
     Returns:
         The report, or ``""`` if nothing has been recorded.
     """
-    return _TIMER.report_timings(flatten=flatten)
+    return TIMER.report_timings(flatten=flatten, stats=stats)
 
 
-def log_execution_times(*, flatten: bool = True, logger: logging.Logger | None = None) -> None:
+def log_execution_times(*, flatten: bool = True, logger: logging.Logger | None = None, stats: bool = False) -> None:
     """Log the report from :func:`get_execution_times_report` at ``INFO`` level.
 
     Logs a warning instead if nothing has been recorded. Does nothing, and skips building
@@ -469,10 +602,11 @@ def log_execution_times(*, flatten: bool = True, logger: logging.Logger | None =
     Args:
         flatten: Merge ``counter`` variants of a section.
         logger: The logger to use. Defaults to the ``execution_timer._timer`` logger.
+        stats: Add call statistics, as in :func:`get_execution_times_report`.
     """
     target = logger if logger is not None else _LOGGER
     if target.isEnabledFor(logging.INFO):
-        report = get_execution_times_report(flatten=flatten)
+        report = get_execution_times_report(flatten=flatten, stats=stats)
         if report:
             # Start the multi-line report on its own line, after the log record's prefix.
             target.info("\n%s", report)
@@ -481,7 +615,7 @@ def log_execution_times(*, flatten: bool = True, logger: logging.Logger | None =
 
 
 def get_execution_timings(*, flatten: bool = True) -> dict[tuple[str, ...], TimingReport]:
-    """Get elapsed seconds and category for every recorded section.
+    """Get the time, category and call statistics of every recorded section.
 
     Args:
         flatten: Merge ``counter`` variants of a section.
@@ -490,21 +624,26 @@ def get_execution_timings(*, flatten: bool = True) -> dict[tuple[str, ...], Timi
         A new dictionary keyed by section path, such as ``("solve", "step")``. Changing it
         does not affect the recorded timings.
     """
-    return _TIMER.get_execution_timings(flatten=flatten)
+    return TIMER.get_execution_timings(flatten=flatten)
 
 
 def _build_payload(*, flatten: bool = True) -> TimingsPayload:
     """Build a JSON-serializable snapshot of all timings, including totals and per-category sums."""
-    snapshot = _TIMER.snapshot()
+    snapshot = TIMER.snapshot()
     timings = _flatten(snapshot) if flatten else snapshot
     sections: list[SectionRecord] = [
         {
-            "name": key[-1],
-            "path": list(key),
-            "time": round(timings[key]["elapsed_time"], 6),
-            "category": timings[key]["category"],
+            "name": path[-1],
+            "path": list(path),
+            "time": round(report["time"], 6),
+            "category": report["category"],
+            "self_time": round(report["self_time"], 6),
+            "count": report["count"],
+            "mean": round(report["mean"], 9),
+            "min": round(report["min"], 9),
+            "max": round(report["max"], 9),
         }
-        for key, _ in _ordered_by_hierarchy(timings)
+        for path, _, report in _to_rows(timings)
     ]
     category_totals: dict[str, float] = {}
     for key, info in snapshot.items():
@@ -555,7 +694,7 @@ def get_total_time() -> float:
     Returns:
         The total, or ``0.0`` if nothing has been recorded.
     """
-    return _TIMER.compute_total_time()
+    return TIMER.compute_total_time()
 
 
 def get_total_category_time(category: str) -> float:
@@ -570,17 +709,17 @@ def get_total_category_time(category: str) -> float:
     Returns:
         The total, or ``0.0`` for a category with no sections.
     """
-    return _TIMER.compute_total_category_time(category)
+    return TIMER.compute_total_category_time(category)
 
 
 def clear_execution_timings() -> None:
-    """Discard all recorded timings.
+    """Discard all recorded timings, including the calls recorded for a trace.
 
     A section that is active during the clear is not recorded when it exits. Sections
     started inside it afterwards are recorded as top-level sections. Nesting rules are kept;
     see :func:`clear_forbidden_nesting`.
     """
-    _TIMER.clear()
+    TIMER.clear()
 
 
 def register_forbidden_nesting(outer: str, inner: str) -> None:
@@ -592,12 +731,12 @@ def register_forbidden_nesting(outer: str, inner: str) -> None:
         outer: The enclosing section's category.
         inner: The category that may not appear directly inside it.
     """
-    _TIMER.register_forbidden_nesting(outer, inner)
+    TIMER.register_forbidden_nesting(outer, inner)
 
 
 def clear_forbidden_nesting() -> None:
     """Remove all forbidden-nesting rules."""
-    _TIMER.clear_forbidden_nesting()
+    TIMER.clear_forbidden_nesting()
 
 
 def set_skip_condition(condition: Callable[[], bool] | None) -> None:
@@ -615,7 +754,7 @@ def set_skip_condition(condition: Callable[[], bool] | None) -> None:
         condition: Called on every entry and exit. ``None`` times every section, the
             default.
     """
-    _TIMER.skip_condition = condition
+    TIMER.skip_condition = condition
 
 
 def set_synchronizer(synchronizer: Callable[[], None] | None) -> None:
@@ -632,4 +771,17 @@ def set_synchronizer(synchronizer: Callable[[], None] | None) -> None:
             the clock directly, the default. If it raises when a section exits, the
             section is still recorded and the error becomes a :class:`RuntimeWarning`.
     """
-    _TIMER.synchronizer = synchronizer
+    TIMER.synchronizer = synchronizer
+
+
+def set_trace_recording(enabled: bool) -> None:
+    """Record when each call starts and ends, for :func:`~execution_timer.get_execution_trace_json`.
+
+    Off by default, because every call is then kept in memory until
+    :func:`clear_execution_timings`, rather than added to a running total.
+
+    Args:
+        enabled: Whether calls that finish from now on are recorded. Turning it off keeps the
+            calls recorded so far.
+    """
+    TIMER.tracing = enabled
